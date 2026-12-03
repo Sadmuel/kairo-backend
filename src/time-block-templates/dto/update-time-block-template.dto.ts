@@ -9,8 +9,9 @@ import {
   Max,
   Matches,
 } from 'class-validator';
+import { TemplateTodoTitlesDto } from './template-todo-titles.dto';
 
-export class UpdateTimeBlockTemplateDto {
+export class UpdateTimeBlockTemplateDto extends TemplateTodoTitlesDto {
   @IsOptional()
   @IsString()
   @IsNotEmpty()

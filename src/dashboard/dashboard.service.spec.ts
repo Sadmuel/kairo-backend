@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { NotFoundException } from '@nestjs/common';
 import { mockLoggerProvider } from '../common/test/mock-logger';
 import { DashboardService } from './dashboard.service';
+import { TimeBlockTemplatesService } from 'src/time-block-templates/time-block-templates.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventsService, EventOccurrence } from '../events/events.service';
 import { RecurrenceType } from '@prisma/client';
@@ -81,6 +82,10 @@ describe('DashboardService', () => {
     findByDateRange: jest.fn(),
   };
 
+  const mockTemplatesService = {
+    materializeForDate: jest.fn().mockResolvedValue(undefined),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -92,6 +97,10 @@ describe('DashboardService', () => {
         {
           provide: EventsService,
           useValue: mockEventsService,
+        },
+        {
+          provide: TimeBlockTemplatesService,
+          useValue: mockTemplatesService,
         },
         mockLoggerProvider,
       ],
@@ -125,6 +134,18 @@ describe('DashboardService', () => {
       expect(result).toHaveProperty('today');
       expect(result).toHaveProperty('todayDetail');
       expect(result).toHaveProperty('upcomingEvents');
+    });
+
+    it('should materialize the requested date before reading the dashboard', async () => {
+      await service.getDashboard('user-123', '2024-01-15');
+
+      expect(mockTemplatesService.materializeForDate).toHaveBeenCalledWith(
+        'user-123',
+        new Date('2024-01-15T00:00:00.000Z'),
+      );
+      expect(mockTemplatesService.materializeForDate.mock.invocationCallOrder[0]).toBeLessThan(
+        mockPrismaService.day.findUnique.mock.invocationCallOrder[0],
+      );
     });
 
     it('should return correct streaks data', async () => {
