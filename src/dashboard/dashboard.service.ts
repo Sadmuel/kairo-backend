@@ -3,6 +3,7 @@ import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { EventsService } from 'src/events/events.service';
 import { parseDate } from 'src/days/pipes';
+import { TimeBlockTemplatesService } from 'src/time-block-templates/time-block-templates.service';
 import { DashboardResponseDto } from './dto';
 
 @Injectable()
@@ -10,6 +11,7 @@ export class DashboardService {
   constructor(
     private prisma: PrismaService,
     private eventsService: EventsService,
+    private templatesService: TimeBlockTemplatesService,
     @Inject(WINSTON_MODULE_NEST_PROVIDER)
     private readonly logger: LoggerService,
   ) {}
@@ -25,6 +27,9 @@ export class DashboardService {
       const today = new Date();
       todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
     }
+
+    const dashboardDate = parseDate(todayStr);
+    await this.templatesService.materializeForDate(userId, dashboardDate);
 
     // Calculate 7 days from today for upcoming events
     const todayDate = new Date(todayStr + 'T00:00:00');
@@ -46,7 +51,7 @@ export class DashboardService {
 
       // Get today's full day with time blocks, notes, todos
       this.prisma.day.findUnique({
-        where: { userId_date: { userId, date: parseDate(todayStr) } },
+        where: { userId_date: { userId, date: dashboardDate } },
         include: {
           timeBlocks: {
             orderBy: { order: 'asc' },

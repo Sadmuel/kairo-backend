@@ -218,15 +218,21 @@ describe('TimeBlocksService', () => {
 
     it('should use provided order when specified and no conflict exists', async () => {
       mockDaysService.findOne.mockResolvedValue(mockDay);
-      mockPrismaService.timeBlock.findFirst.mockResolvedValue(null);
-      mockPrismaService.timeBlock.create.mockResolvedValue(mockTimeBlock);
+      const tx = {
+        $queryRaw: jest.fn().mockResolvedValue([]),
+        timeBlock: {
+          findFirst: jest.fn().mockResolvedValue(null),
+          create: jest.fn().mockResolvedValue(mockTimeBlock),
+        },
+      };
+      mockPrismaService.$transaction.mockImplementation((callback) => callback(tx));
 
       await service.create('user-123', { ...createDto, order: 5 });
 
-      expect(prisma.timeBlock.findFirst).toHaveBeenCalledWith({
+      expect(tx.timeBlock.findFirst).toHaveBeenCalledWith({
         where: { dayId: 'day-123', order: 5 },
       });
-      expect(prisma.timeBlock.create).toHaveBeenCalledWith(
+      expect(tx.timeBlock.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({ order: 5 }),
         }),
@@ -235,7 +241,14 @@ describe('TimeBlocksService', () => {
 
     it('should throw BadRequestException when provided order conflicts with existing', async () => {
       mockDaysService.findOne.mockResolvedValue(mockDay);
-      mockPrismaService.timeBlock.findFirst.mockResolvedValue({ id: 'existing-tb', order: 5 });
+      const tx = {
+        $queryRaw: jest.fn().mockResolvedValue([]),
+        timeBlock: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'existing-tb', order: 5 }),
+          create: jest.fn(),
+        },
+      };
+      mockPrismaService.$transaction.mockImplementation((callback) => callback(tx));
 
       await expect(service.create('user-123', { ...createDto, order: 5 })).rejects.toThrow(
         BadRequestException,
@@ -243,6 +256,7 @@ describe('TimeBlocksService', () => {
       await expect(service.create('user-123', { ...createDto, order: 5 })).rejects.toThrow(
         'A time block with order 5 already exists for this day',
       );
+      expect(tx.timeBlock.create).not.toHaveBeenCalled();
     });
 
     it('should throw BadRequestException when end time is before start time', async () => {
@@ -317,6 +331,7 @@ describe('TimeBlocksService', () => {
 
       const updatedTimeBlock = { ...mockTimeBlock, isCompleted: true };
       const mockTxClient = {
+        $queryRaw: jest.fn().mockResolvedValue([]),
         timeBlock: {
           update: jest.fn().mockResolvedValue(updatedTimeBlock),
         },
@@ -353,6 +368,7 @@ describe('TimeBlocksService', () => {
 
   describe('remove', () => {
     const mockTxClient = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
       timeBlock: {
         findUnique: jest.fn(),
         findMany: jest.fn(),

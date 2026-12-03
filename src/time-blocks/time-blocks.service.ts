@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, Inject, LoggerService } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { PrismaService, TransactionClient } from 'src/prisma/prisma.service';
 import { DaysService } from 'src/days/days.service';
@@ -53,29 +54,37 @@ export class TimeBlocksService {
       throw new BadRequestException('End time must be after start time');
     }
 
-    // If order is explicitly provided, check for conflicts first
     if (dto.order !== undefined) {
-      const existing = await this.prisma.timeBlock.findFirst({
-        where: { dayId: dto.dayId, order: dto.order },
-      });
-      if (existing) {
-        throw new BadRequestException(
-          `A time block with order ${dto.order} already exists for this day`,
-        );
-      }
-      const created = await this.prisma.timeBlock.create({
-        data: {
-          name: dto.name,
-          startTime: dto.startTime,
-          endTime: dto.endTime,
-          color: dto.color,
-          order: dto.order,
-          dayId: dto.dayId,
+      const order = dto.order;
+      const created = await this.prisma.$transaction(
+        async (tx) => {
+          // Materialization reserves orders under the same day lock.
+          await this.lockDay(tx, dto.dayId);
+          const existing = await tx.timeBlock.findFirst({
+            where: { dayId: dto.dayId, order },
+          });
+          if (existing) {
+            throw new BadRequestException(
+              `A time block with order ${order} already exists for this day`,
+            );
+          }
+
+          return tx.timeBlock.create({
+            data: {
+              name: dto.name,
+              startTime: dto.startTime,
+              endTime: dto.endTime,
+              color: dto.color,
+              order,
+              dayId: dto.dayId,
+            },
+            include: {
+              notes: true,
+            },
+          });
         },
-        include: {
-          notes: true,
-        },
-      });
+        { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+      );
       this.logger.log(
         { message: 'Time block created', timeBlockId: created.id, dayId: dto.dayId },
         'TimeBlocksService',
@@ -125,6 +134,7 @@ export class TimeBlocksService {
     // If isCompleted is being updated, wrap both operations in a transaction
     if (dto.isCompleted !== undefined) {
       return this.prisma.$transaction(async (tx: TransactionClient) => {
+        await this.lockDay(tx, timeBlock.dayId);
         const updated = await tx.timeBlock.update({
           where: { id },
           data: dto,
@@ -154,6 +164,14 @@ export class TimeBlocksService {
     const { dayId } = timeBlock;
 
     await this.prisma.$transaction(async (tx) => {
+      if (timeBlock.templateId) {
+        // Keep the same template-before-day lock order as materialization.
+        await tx.$queryRaw`
+          SELECT "id" FROM "TimeBlockTemplate" WHERE "id" = ${timeBlock.templateId} FOR KEY SHARE
+        `;
+      }
+      await this.lockDay(tx, dayId);
+
       // Re-fetch within transaction for consistency, including day date for exclusion
       const block = await tx.timeBlock.findUnique({
         where: { id },
@@ -207,6 +225,10 @@ export class TimeBlocksService {
       { message: 'Time block deleted', timeBlockId: id, dayId },
       'TimeBlocksService',
     );
+  }
+
+  private async lockDay(tx: TransactionClient, dayId: string): Promise<void> {
+    await tx.$queryRaw`SELECT "id" FROM "Day" WHERE "id" = ${dayId} FOR NO KEY UPDATE`;
   }
 
   async reorder(userId: string, dayId: string, dto: ReorderTimeBlocksDto) {

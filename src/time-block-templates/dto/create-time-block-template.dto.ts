@@ -8,12 +8,14 @@ import {
   Min,
   Max,
   Matches,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CreateTemplateNoteDto } from './create-template-note.dto';
+import { TemplateTodoTitlesDto } from './template-todo-titles.dto';
 
-export class CreateTimeBlockTemplateDto {
+export class CreateTimeBlockTemplateDto extends TemplateTodoTitlesDto {
   @IsString()
   @IsNotEmpty()
   name: string;
@@ -40,6 +42,10 @@ export class CreateTimeBlockTemplateDto {
   @Min(1, { each: true })
   @Max(7, { each: true })
   daysOfWeek: number[];
+
+  @ValidateIf((_dto, value) => value !== undefined)
+  @IsString()
+  activeFrom?: string;
 
   @IsOptional()
   @IsArray()
