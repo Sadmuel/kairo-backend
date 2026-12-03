@@ -139,7 +139,9 @@ model TimeBlockTemplate {
   endTime     String
   color       String?
   daysOfWeek  Int[]
+  todoTitles  String[]  @default([])
   isActive    Boolean   @default(true)
+  activeFrom  DateTime? @db.Date
   activeUntil DateTime? @db.Date
   userId      String
   createdAt   DateTime  @default(now())

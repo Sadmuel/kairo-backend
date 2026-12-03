@@ -1,11 +1,15 @@
 import { Injectable, NotFoundException, BadRequestException, Inject, LoggerService } from '@nestjs/common';
+import { Prisma, TimeBlockTemplate } from '@prisma/client';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
+import { parseCalendarDate } from 'src/days/pipes';
 import { PrismaService, TransactionClient } from 'src/prisma/prisma.service';
 import {
   CreateTimeBlockTemplateDto,
   UpdateTimeBlockTemplateDto,
   DeactivateTemplateDto,
 } from './dto';
+
+type TemplateSchedule = Pick<TimeBlockTemplate, 'id' | 'daysOfWeek' | 'activeFrom' | 'activeUntil'>;
 
 @Injectable()
 export class TimeBlockTemplatesService {
@@ -51,6 +55,11 @@ export class TimeBlockTemplatesService {
       throw new BadRequestException('daysOfWeek must contain unique values');
     }
 
+    if (dto.todoTitles?.length && dto.activeFrom === undefined) {
+      throw new BadRequestException('activeFrom is required for recurring tasks');
+    }
+    const activeFrom = dto.activeFrom === undefined ? undefined : parseCalendarDate(dto.activeFrom);
+
     const template = await this.prisma.timeBlockTemplate.create({
       data: {
         name: dto.name,
@@ -58,6 +67,8 @@ export class TimeBlockTemplatesService {
         endTime: dto.endTime,
         color: dto.color,
         daysOfWeek: dto.daysOfWeek,
+        activeFrom,
+        todoTitles: dto.todoTitles,
         userId,
         notes: dto.notes?.length
           ? {
@@ -105,6 +116,7 @@ export class TimeBlockTemplatesService {
         endTime: dto.endTime,
         color: dto.color,
         daysOfWeek: dto.daysOfWeek,
+        ...(dto.todoTitles !== undefined && { todoTitles: { set: dto.todoTitles } }),
       },
       include: {
         notes: { orderBy: { order: 'asc' } },
@@ -160,132 +172,190 @@ export class TimeBlockTemplatesService {
   // ─── Materialization Engine ──────────────────────────────────────────
 
   async materializeForDateRange(userId: string, startDate: Date, endDate: Date): Promise<void> {
-    // 1. Fetch active templates for this user
-    const templates = await this.prisma.timeBlockTemplate.findMany({
+    const schedules = await this.prisma.timeBlockTemplate.findMany({
       where: {
         userId,
         isActive: true,
-        OR: [{ activeUntil: null }, { activeUntil: { gte: startDate } }],
+        AND: [
+          { OR: [{ activeFrom: null }, { activeFrom: { lte: endDate } }] },
+          { OR: [{ activeUntil: null }, { activeUntil: { gte: startDate } }] },
+        ],
       },
-      include: {
-        notes: { orderBy: { order: 'asc' } },
-      },
+      select: { id: true, daysOfWeek: true, activeFrom: true, activeUntil: true },
     });
+    if (schedules.length === 0) return;
 
-    if (templates.length === 0) return;
+    const templateIds = schedules.map((schedule) => schedule.id);
+    const dateRange = { gte: startDate, lte: endDate };
+    const [existingBlocks, exclusions] = await Promise.all([
+      this.prisma.timeBlock.findMany({
+        where: { templateId: { in: templateIds }, day: { userId, date: dateRange } },
+        select: { templateId: true, day: { select: { date: true } } },
+      }),
+      this.prisma.materializationExclusion.findMany({
+        where: { templateId: { in: templateIds }, date: dateRange },
+        select: { templateId: true, date: true },
+      }),
+    ]);
 
-    const templateIds = templates.map((t) => t.id);
-
-    // 2. Fetch existing materialized blocks in range
-    const existingBlocks = await this.prisma.timeBlock.findMany({
-      where: {
-        templateId: { in: templateIds },
-        day: {
-          userId,
-          date: { gte: startDate, lte: endDate },
-        },
-      },
-      select: { templateId: true, day: { select: { date: true } } },
-    });
-
-    // 3. Fetch exclusions in range
-    const exclusions = await this.prisma.materializationExclusion.findMany({
-      where: {
-        templateId: { in: templateIds },
-        date: { gte: startDate, lte: endDate },
-      },
-    });
-
-    // 4. Build lookup sets
-    const existingSet = new Set(
-      existingBlocks.map((b) => `${b.templateId}:${b.day.date.toISOString().split('T')[0]}`),
-    );
-    const exclusionSet = new Set(
-      exclusions.map((e) => `${e.templateId}:${e.date.toISOString().split('T')[0]}`),
-    );
-
-    // 5. Collect all materializations needed
-    const toMaterialize: {
-      template: (typeof templates)[0];
-      date: Date;
-    }[] = [];
-
-    const currentDate = new Date(startDate);
-    while (currentDate <= endDate) {
-      const jsDay = currentDate.getUTCDay();
-      const isoDay = jsDay === 0 ? 7 : jsDay;
-      const dateStr = currentDate.toISOString().split('T')[0];
-
-      for (const template of templates) {
-        if (!template.daysOfWeek.includes(isoDay)) continue;
-
-        // Skip if activeUntil is before this date
-        if (template.activeUntil && template.activeUntil < currentDate) continue;
-
-        const key = `${template.id}:${dateStr}`;
-        if (existingSet.has(key) || exclusionSet.has(key)) continue;
-
-        toMaterialize.push({
-          template,
-          date: new Date(currentDate),
-        });
-      }
-
-      currentDate.setUTCDate(currentDate.getUTCDate() + 1);
+    const skippedOccurrences = new Set([
+      ...existingBlocks.map((block) => `${block.templateId}:${block.day.date.getTime()}`),
+      ...exclusions.map((exclusion) => `${exclusion.templateId}:${exclusion.date.getTime()}`),
+    ]);
+    if (this.collectCandidateDays(schedules, startDate, endDate, skippedOccurrences).length === 0) {
+      return;
     }
 
-    if (toMaterialize.length === 0) return;
+    await this.prisma.$transaction(
+      async (tx) => {
+        // Serialize against edits and deactivation before acquiring day locks.
+        const lockedTemplates = await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "TimeBlockTemplate"
+          WHERE "userId" = ${userId} AND "isActive" AND "id" IN (${Prisma.join(templateIds)})
+          ORDER BY "id" FOR SHARE
+        `;
+        if (lockedTemplates.length === 0) return;
 
-    // 6. Materialize in a single transaction
-    try {
-      await this.prisma.$transaction(async (tx: TransactionClient) => {
-        for (const { template, date } of toMaterialize) {
-          // Upsert day
-          const day = await tx.day.upsert({
-            where: { userId_date: { userId, date } },
-            create: { date, userId },
-            update: {},
-          });
+        const activeTemplateIds = lockedTemplates.map((template) => template.id);
+        const templates = await tx.timeBlockTemplate.findMany({
+          where: { id: { in: activeTemplateIds } },
+          include: { notes: { orderBy: { order: 'asc' } } },
+        });
+        const candidates = this.collectCandidateDays(
+          templates,
+          startDate,
+          endDate,
+          skippedOccurrences,
+        );
+        if (candidates.length === 0) return;
 
-          // Atomically get next order
-          const updatedDay = await tx.day.update({
+        await tx.day.createMany({
+          data: candidates.map(({ date }) => ({ userId, date })),
+          skipDuplicates: true,
+        });
+
+        const dates = candidates.map(
+          ({ date }) => Prisma.sql`${date.toISOString().slice(0, 10)}::date`,
+        );
+        const lockedDays = await tx.$queryRaw<
+          { id: string; date: Date; nextTimeBlockOrder: number }[]
+        >`
+          SELECT "id", "date", "nextTimeBlockOrder" FROM "Day"
+          WHERE "userId" = ${userId} AND "date" IN (${Prisma.join(dates)})
+          ORDER BY "date" FOR NO KEY UPDATE
+        `;
+        const daysByDate = new Map(lockedDays.map((day) => [day.date.getTime(), day]));
+        // Re-read occurrences and exclusions after the locks, including concurrent commits.
+        const blocks = await tx.timeBlock.findMany({
+          where: { dayId: { in: lockedDays.map((day) => day.id) } },
+          select: { dayId: true, templateId: true, order: true },
+        });
+        const latestExclusions = await tx.materializationExclusion.findMany({
+          where: { templateId: { in: activeTemplateIds }, date: dateRange },
+          select: { templateId: true, date: true },
+        });
+        const existing = new Set(blocks.map((block) => `${block.templateId}:${block.dayId}`));
+        const excluded = new Set(
+          latestExclusions.map(
+            (exclusion) => `${exclusion.templateId}:${exclusion.date.getTime()}`,
+          ),
+        );
+        const highestOrders = new Map<string, number>();
+        for (const block of blocks) {
+          highestOrders.set(
+            block.dayId,
+            Math.max(highestOrders.get(block.dayId) ?? -1, block.order),
+          );
+        }
+
+        for (const candidate of candidates) {
+          const dayKey = candidate.date.getTime();
+          const day = daysByDate.get(dayKey);
+          if (!day) continue;
+
+          const missing = candidate.templates.filter(
+            (template) =>
+              !existing.has(`${template.id}:${day.id}`) &&
+              !excluded.has(`${template.id}:${dayKey}`),
+          );
+          if (missing.length === 0) continue;
+
+          // Explicitly ordered existing blocks may have advanced beyond the day counter.
+          const firstOrder = Math.max(
+            day.nextTimeBlockOrder,
+            (highestOrders.get(day.id) ?? -1) + 1,
+          );
+          await tx.day.update({
             where: { id: day.id },
-            data: { nextTimeBlockOrder: { increment: 1 } },
-            select: { nextTimeBlockOrder: true },
-          });
-          const order = updatedDay.nextTimeBlockOrder - 1;
-
-          // Create time block
-          const newBlock = await tx.timeBlock.create({
-            data: {
-              name: template.name,
-              startTime: template.startTime,
-              endTime: template.endTime,
-              color: template.color,
-              isCompleted: false,
-              order,
-              dayId: day.id,
-              templateId: template.id,
-            },
+            data: { nextTimeBlockOrder: firstOrder + missing.length },
           });
 
-          // Copy template notes
-          if (template.notes.length > 0) {
-            await tx.note.createMany({
-              data: template.notes.map((note, index) => ({
-                content: note.content,
-                order: index,
-                timeBlockId: newBlock.id,
-              })),
+          for (const [index, template] of missing.entries()) {
+            const newBlock = await tx.timeBlock.create({
+              data: {
+                name: template.name,
+                startTime: template.startTime,
+                endTime: template.endTime,
+                color: template.color,
+                order: firstOrder + index,
+                dayId: day.id,
+                templateId: template.id,
+                nextNoteOrder: template.notes.length,
+              },
             });
+
+            if (template.notes.length > 0) {
+              await tx.note.createMany({
+                data: template.notes.map((note, order) => ({
+                  content: note.content,
+                  order,
+                  timeBlockId: newBlock.id,
+                })),
+              });
+            }
+
+            if (template.todoTitles.length > 0) {
+              await tx.todo.createMany({
+                data: template.todoTitles.map((title, order) => ({
+                  title,
+                  order,
+                  userId,
+                  timeBlockId: newBlock.id,
+                })),
+              });
+            }
           }
         }
-      });
-    } catch (error) {
-      // Handle unique constraint violations gracefully (concurrent requests)
-      if (error?.code === 'P2002') return;
-      throw error;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  private collectCandidateDays<T extends TemplateSchedule>(
+    templates: T[],
+    startDate: Date,
+    endDate: Date,
+    skippedOccurrences: ReadonlySet<string>,
+  ) {
+    const candidates: { date: Date; templates: T[] }[] = [];
+    for (
+      const date = new Date(startDate);
+      date <= endDate;
+      date.setUTCDate(date.getUTCDate() + 1)
+    ) {
+      const weekday = date.getUTCDay() || 7;
+      const scheduled = templates.filter(
+        (template) =>
+          template.daysOfWeek.includes(weekday) &&
+          (!template.activeFrom || template.activeFrom <= date) &&
+          (!template.activeUntil || template.activeUntil >= date) &&
+          !skippedOccurrences.has(`${template.id}:${date.getTime()}`),
+      );
+      if (scheduled.length > 0) {
+        candidates.push({ date: new Date(date), templates: scheduled });
+      }
     }
+    return candidates;
   }
 
   async materializeForDate(userId: string, date: Date): Promise<void> {

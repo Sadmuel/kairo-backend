@@ -15,7 +15,9 @@ describe('TimeBlockTemplatesService', () => {
     endTime: '08:00',
     color: '#A5D8FF',
     daysOfWeek: [1, 3, 5],
+    todoTitles: [],
     isActive: true,
+    activeFrom: null,
     activeUntil: null,
     userId: 'user-123',
     createdAt: new Date(),
@@ -27,25 +29,15 @@ describe('TimeBlockTemplatesService', () => {
     timeBlockTemplate: {
       findMany: jest.fn(),
       findFirst: jest.fn(),
-      findUnique: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
       delete: jest.fn(),
     },
     timeBlock: {
       findMany: jest.fn(),
-      create: jest.fn(),
-      deleteMany: jest.fn(),
     },
     materializationExclusion: {
       findMany: jest.fn(),
-    },
-    day: {
-      upsert: jest.fn(),
-      update: jest.fn(),
-    },
-    note: {
-      createMany: jest.fn(),
     },
     $transaction: jest.fn(),
   };
@@ -153,6 +145,8 @@ describe('TimeBlockTemplatesService', () => {
           endTime: '08:00',
           color: '#A5D8FF',
           daysOfWeek: [1, 3, 5],
+          activeFrom: undefined,
+          todoTitles: undefined,
           userId: 'user-123',
           notes: undefined,
         },
@@ -186,6 +180,23 @@ describe('TimeBlockTemplatesService', () => {
         }),
         include: { notes: { orderBy: { order: 'asc' } } },
       });
+    });
+
+    it('should store ordered titles and the civil date when creating a checklist', async () => {
+      mockPrismaService.timeBlockTemplate.create.mockResolvedValue(mockTemplate);
+
+      await service.create('user-123', {
+        ...createDto,
+        activeFrom: '2024-01-15',
+        todoTitles: ['Warm up', 'Cool down'],
+      });
+
+      expect(prisma.timeBlockTemplate.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          activeFrom: new Date('2024-01-15T00:00:00.000Z'),
+          todoTitles: ['Warm up', 'Cool down'],
+        }),
+      }));
     });
 
     it('should throw BadRequestException when end time is before start time', async () => {
@@ -287,6 +298,17 @@ describe('TimeBlockTemplatesService', () => {
 
       // Should not throw
       expect(prisma.timeBlockTemplate.update).toHaveBeenCalled();
+    });
+
+    it.each([{ todoTitles: ['Warm up', 'Cool down'] }, { todoTitles: [] }])('should replace the checklist with $todoTitles', async ({ todoTitles }) => {
+      mockPrismaService.timeBlockTemplate.findFirst.mockResolvedValue(mockTemplate);
+      mockPrismaService.timeBlockTemplate.update.mockResolvedValue(mockTemplate);
+
+      await service.update('tpl-123', 'user-123', { todoTitles });
+
+      expect(prisma.timeBlockTemplate.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ todoTitles: { set: todoTitles } }),
+      }));
     });
 
     it('should throw NotFoundException when template not found', async () => {
@@ -421,466 +443,222 @@ describe('TimeBlockTemplatesService', () => {
     });
   });
 
-  // ─── materializeForDateRange ──────────────────────────────────────────
-
   describe('materializeForDateRange', () => {
-    // Helper: make a UTC date
-    const utcDate = (dateStr: string) => new Date(`${dateStr}T00:00:00.000Z`);
+    const utcDate = (date: string) => new Date(`${date}T00:00:00.000Z`);
+    const monday = '2024-01-15';
+    const sunday = '2024-01-21';
 
-    it('should do nothing when user has no active templates', async () => {
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([]);
+    function arrange(templates: object[] = [mockTemplate]) {
+      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue(templates);
+      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
+      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
 
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-21'),
-      );
+      const createDays = jest.fn();
+      const transaction = {
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValueOnce(templates)
+          .mockImplementationOnce(async () => {
+            const [{ data }] = createDays.mock.calls[0];
+            return data.map(({ date }: { date: Date }) => ({
+              id: `day-${date.toISOString().slice(0, 10)}`,
+              date,
+              nextTimeBlockOrder: 2,
+            }));
+          }),
+        timeBlockTemplate: { findMany: jest.fn().mockResolvedValue(templates) },
+        day: { createMany: createDays, update: jest.fn() },
+        timeBlock: {
+          findMany: jest.fn().mockResolvedValue([]),
+          create: jest.fn().mockResolvedValue({ id: 'new-block' }),
+        },
+        materializationExclusion: { findMany: jest.fn().mockResolvedValue([]) },
+        note: { createMany: jest.fn() },
+        todo: { createMany: jest.fn() },
+      };
+      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(transaction));
+      return transaction;
+    }
+
+    it('should do nothing if the user has no active templates', async () => {
+      arrange([]);
+
+      await service.materializeForDateRange('user-123', utcDate(monday), utcDate(sunday));
 
       expect(prisma.timeBlock.findMany).not.toHaveBeenCalled();
       expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 
-    it('should materialize blocks for matching weekdays', async () => {
-      // Mon=1, Wed=3, Fri=5 template
-      const template = { ...mockTemplate, daysOfWeek: [1, 3, 5], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
+    it.each([
+      { daysOfWeek: [1, 3, 5], expected: [monday, '2024-01-17', '2024-01-19'] },
+      { daysOfWeek: [2, 4], expected: ['2024-01-16', '2024-01-18'] },
+      { daysOfWeek: [7], expected: [sunday] },
+    ])('should materialize only days matching $daysOfWeek', async ({ daysOfWeek, expected }) => {
+      const tx = arrange([{ ...mockTemplate, daysOfWeek }]);
 
-      // 2024-01-15 (Mon) to 2024-01-21 (Sun) — should match Mon(15), Wed(17), Fri(19)
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: {
-          createMany: jest.fn(),
-        },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
+      await service.materializeForDateRange('user-123', utcDate(monday), utcDate(sunday));
 
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-21'),
-      );
-
-      // Should create exactly 3 time blocks (Mon, Wed, Fri)
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(3);
-      expect(mockTxClient.day.upsert).toHaveBeenCalledTimes(3);
+      expect(tx.day.createMany).toHaveBeenCalledWith({
+        data: expected.map((date) => ({ userId: 'user-123', date: utcDate(date) })),
+        skipDuplicates: true,
+      });
+      expect(tx.timeBlock.create).toHaveBeenCalledTimes(expected.length);
     });
 
-    it('should skip dates that already have materialized blocks', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1, 3, 5], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
+    it('should respect the inclusive start and end dates', async () => {
+      const from = utcDate('2024-01-17');
+      const until = utcDate('2024-01-19');
+      const tx = arrange([{ ...mockTemplate, activeFrom: from, activeUntil: until }]);
 
-      // Wednesday 2024-01-17 already has a block
+      await service.materializeForDateRange('user-123', utcDate(monday), utcDate(sunday));
+
+      expect(tx.day.createMany).toHaveBeenCalledWith({
+        data: [
+          { userId: 'user-123', date: from },
+          { userId: 'user-123', date: until },
+        ],
+        skipDuplicates: true,
+      });
+    });
+
+    it('should skip existing and excluded occurrences before taking locks', async () => {
+      const tx = arrange();
       mockPrismaService.timeBlock.findMany.mockResolvedValue([
         { templateId: 'tpl-123', day: { date: utcDate('2024-01-17') } },
       ]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-21'),
-      );
-
-      // Only Mon(15) and Fri(19) — Wed(17) skipped
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(2);
-    });
-
-    it('should skip dates with exclusions', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1, 3, 5], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-
-      // Friday 2024-01-19 has an exclusion (user deleted it previously)
       mockPrismaService.materializationExclusion.findMany.mockResolvedValue([
         { templateId: 'tpl-123', date: utcDate('2024-01-19') },
       ]);
 
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
+      await service.materializeForDateRange('user-123', utcDate(monday), utcDate(sunday));
 
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-21'),
-      );
-
-      // Only Mon(15) and Wed(17) — Fri(19) excluded
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(2);
-    });
-
-    it('should skip dates after template activeUntil', async () => {
-      const template = {
-        ...mockTemplate,
-        daysOfWeek: [1, 3, 5],
-        activeUntil: utcDate('2024-01-17'), // Active until Wednesday
-        notes: [],
-      };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-21'),
-      );
-
-      // Mon(15) and Wed(17) only — Fri(19) is after activeUntil
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(2);
-    });
-
-    it('should not match non-matching weekdays', async () => {
-      // Template only for Tuesday (2) and Thursday (4)
-      const template = { ...mockTemplate, daysOfWeek: [2, 4], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      // 2024-01-15 (Mon) to 2024-01-21 (Sun) — Tue=16, Thu=18
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-21'),
-      );
-
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(2);
-
-      // Verify the dates are correct (Tue and Thu)
-      const createCalls = mockTxClient.timeBlock.create.mock.calls;
-      expect(createCalls[0][0].data).toEqual(
-        expect.objectContaining({ name: 'Gym', templateId: 'tpl-123' }),
-      );
-    });
-
-    it('should handle Sunday (ISO day 7) correctly', async () => {
-      // Template only for Sunday (7)
-      const template = { ...mockTemplate, daysOfWeek: [7], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      // 2024-01-14 (Sun) to 2024-01-21 (Sun) — two Sundays
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-14'),
-        utcDate('2024-01-21'),
-      );
-
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(2);
-    });
-
-    it('should copy template notes to materialized blocks', async () => {
-      const templateWithNotes = {
-        ...mockTemplate,
-        daysOfWeek: [1], // Monday only
-        notes: [
-          { id: 'tn-1', content: 'Warm up', order: 0, templateId: 'tpl-123' },
-          { id: 'tn-2', content: 'Cool down', order: 1, templateId: 'tpl-123' },
-        ],
-      };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([templateWithNotes]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: {
-          createMany: jest.fn().mockResolvedValue({ count: 2 }),
-        },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      // 2024-01-15 is a Monday
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-15'),
-      );
-
-      expect(mockTxClient.note.createMany).toHaveBeenCalledWith({
-        data: [
-          { content: 'Warm up', order: 0, timeBlockId: 'tb-new' },
-          { content: 'Cool down', order: 1, timeBlockId: 'tb-new' },
-        ],
+      expect(tx.day.createMany).toHaveBeenCalledWith({
+        data: [{ userId: 'user-123', date: utcDate(monday) }],
+        skipDuplicates: true,
       });
     });
 
-    it('should not create notes when template has no notes', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-15'),
-      );
-
-      expect(mockTxClient.note.createMany).not.toHaveBeenCalled();
-    });
-
-    it('should use atomic order counter for each materialized block', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 3 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
-
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-15'),
-      );
-
-      expect(mockTxClient.day.update).toHaveBeenCalledWith({
-        where: { id: 'day-new' },
-        data: { nextTimeBlockOrder: { increment: 1 } },
-        select: { nextTimeBlockOrder: true },
-      });
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({ order: 2 }), // nextTimeBlockOrder(3) - 1
-      });
-    });
-
-    it('should do nothing when all dates are already materialized', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-
-      // Monday already has a block
+    it('should not start a transaction if all occurrences already exist', async () => {
+      arrange();
       mockPrismaService.timeBlock.findMany.mockResolvedValue([
-        { templateId: 'tpl-123', day: { date: utcDate('2024-01-15') } },
+        { templateId: 'tpl-123', day: { date: utcDate(monday) } },
       ]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
 
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-15'),
-      );
+      await service.materializeForDate('user-123', utcDate(monday));
 
       expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 
-    it('should swallow P2002 unique constraint errors for concurrent safety', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
+    it('should recheck a concurrent occurrence and exclusion after locking days', async () => {
+      const tx = arrange();
+      tx.timeBlock.findMany.mockResolvedValue([
+        { templateId: 'tpl-123', dayId: `day-${monday}`, order: 0 },
+      ]);
+      tx.materializationExclusion.findMany.mockResolvedValue([
+        { templateId: 'tpl-123', date: utcDate('2024-01-17') },
+      ]);
 
-      const p2002Error = { code: 'P2002', message: 'Unique constraint failed' };
-      mockPrismaService.$transaction.mockRejectedValue(p2002Error);
+      await service.materializeForDateRange('user-123', utcDate(monday), utcDate(sunday));
 
-      // Should not throw
-      await expect(
-        service.materializeForDateRange('user-123', utcDate('2024-01-15'), utcDate('2024-01-15')),
-      ).resolves.toBeUndefined();
+      expect(tx.timeBlock.create).toHaveBeenCalledTimes(1);
+      expect(tx.timeBlock.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ dayId: 'day-2024-01-19' }),
+      });
     });
 
-    it('should re-throw non-P2002 errors', async () => {
-      const template = { ...mockTemplate, daysOfWeek: [1], notes: [] };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const otherError = new Error('Database connection failed');
-      mockPrismaService.$transaction.mockRejectedValue(otherError);
-
-      await expect(
-        service.materializeForDateRange('user-123', utcDate('2024-01-15'), utcDate('2024-01-15')),
-      ).rejects.toThrow('Database connection failed');
-    });
-
-    it('should create materialized blocks with correct data from template', async () => {
-      const template = {
-        ...mockTemplate,
-        name: 'Meditation',
-        startTime: '06:00',
-        endTime: '06:30',
-        color: '#FFD700',
-        daysOfWeek: [1],
-        notes: [],
-      };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
-
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-123' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
+    it('should copy the locked template fields, notes and ordered todo titles', async () => {
+      const tx = arrange();
+      tx.timeBlockTemplate.findMany.mockResolvedValue([
+        {
+          ...mockTemplate,
+          name: 'Meditation',
+          startTime: '06:00',
+          endTime: '06:30',
+          color: '#FFD700',
+          notes: [
+            { content: 'Warm up', order: 0 },
+            { content: 'Cool down', order: 1 },
+          ],
+          todoTitles: ['Prepare breakfast', 'Eat breakfast'],
         },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
+      ]);
 
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-15'),
-      );
+      await service.materializeForDate('user-123', utcDate(monday));
 
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledWith({
+      expect(tx.timeBlock.create).toHaveBeenCalledWith({
         data: {
           name: 'Meditation',
           startTime: '06:00',
           endTime: '06:30',
           color: '#FFD700',
-          isCompleted: false,
-          order: 0,
-          dayId: 'day-123',
+          order: 2,
+          dayId: `day-${monday}`,
           templateId: 'tpl-123',
+          nextNoteOrder: 2,
         },
+      });
+      expect(tx.note.createMany).toHaveBeenCalledWith({
+        data: [
+          { content: 'Warm up', order: 0, timeBlockId: 'new-block' },
+          { content: 'Cool down', order: 1, timeBlockId: 'new-block' },
+        ],
+      });
+      expect(tx.todo.createMany).toHaveBeenCalledWith({
+        data: [
+          { title: 'Prepare breakfast', order: 0, userId: 'user-123', timeBlockId: 'new-block' },
+          { title: 'Eat breakfast', order: 1, userId: 'user-123', timeBlockId: 'new-block' },
+        ],
       });
     });
 
-    it('should handle multiple templates for the same day', async () => {
-      const template1 = { ...mockTemplate, id: 'tpl-1', daysOfWeek: [1], notes: [] };
-      const template2 = {
-        ...mockTemplate,
-        id: 'tpl-2',
-        name: 'Study',
-        daysOfWeek: [1],
-        notes: [],
-      };
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([template1, template2]);
-      mockPrismaService.timeBlock.findMany.mockResolvedValue([]);
-      mockPrismaService.materializationExclusion.findMany.mockResolvedValue([]);
+    it('should use available orders for multiple templates and skip empty child inserts', async () => {
+      const tx = arrange([mockTemplate, { ...mockTemplate, id: 'tpl-2' }]);
+      tx.timeBlock.findMany.mockResolvedValue([
+        { templateId: null, dayId: `day-${monday}`, order: 9 },
+      ]);
 
-      const mockTxClient = {
-        day: {
-          upsert: jest.fn().mockResolvedValue({ id: 'day-new' }),
-          update: jest.fn().mockResolvedValue({ nextTimeBlockOrder: 1 }),
-        },
-        timeBlock: {
-          create: jest.fn().mockResolvedValue({ id: 'tb-new' }),
-        },
-        note: { createMany: jest.fn() },
-      };
-      mockPrismaService.$transaction.mockImplementation(async (callback) => callback(mockTxClient));
+      await service.materializeForDate('user-123', utcDate(monday));
 
-      await service.materializeForDateRange(
-        'user-123',
-        utcDate('2024-01-15'),
-        utcDate('2024-01-15'),
-      );
-
-      expect(mockTxClient.timeBlock.create).toHaveBeenCalledTimes(2);
+      expect(tx.day.update).toHaveBeenCalledWith({
+        where: { id: `day-${monday}` },
+        data: { nextTimeBlockOrder: 12 },
+      });
+      expect(tx.timeBlock.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ order: 10, templateId: 'tpl-123' }),
+      });
+      expect(tx.timeBlock.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ order: 11, templateId: 'tpl-2' }),
+      });
+      expect(tx.note.createMany).not.toHaveBeenCalled();
+      expect(tx.todo.createMany).not.toHaveBeenCalled();
     });
-  });
 
-  // ─── materializeForDate ───────────────────────────────────────────────
+    it.each([{ code: 'P2002' }, new Error('Database connection failed')])(
+      'should propagate transaction errors %j',
+      async (error) => {
+        arrange();
+        mockPrismaService.$transaction.mockRejectedValue(error);
 
-  describe('materializeForDate', () => {
-    it('should delegate to materializeForDateRange with same start and end date', async () => {
-      mockPrismaService.timeBlockTemplate.findMany.mockResolvedValue([]);
+        await expect(service.materializeForDate('user-123', utcDate(monday))).rejects.toBe(error);
+      },
+    );
 
-      const date = new Date('2024-01-15T00:00:00.000Z');
+    it('should request matching schedules when called for a single date', async () => {
+      arrange([]);
+      const date = utcDate(monday);
+
       await service.materializeForDate('user-123', date);
 
       expect(prisma.timeBlockTemplate.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: expect.objectContaining({
+          where: {
             userId: 'user-123',
-            OR: [{ activeUntil: null }, { activeUntil: { gte: date } }],
-          }),
+            isActive: true,
+            AND: [
+              { OR: [{ activeFrom: null }, { activeFrom: { lte: date } }] },
+              { OR: [{ activeUntil: null }, { activeUntil: { gte: date } }] },
+            ],
+          },
         }),
       );
     });
